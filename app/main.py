@@ -159,6 +159,72 @@ def json_get(req: JsonGetRequest, _: None = Depends(require_api_key)) -> dict:
     return {"result": _parse_maybe_json_string(result)}
 
 
+@app.post("/redis/fetch-recursive")
+def fetch_recursive(req: JsonGetRequest, _: None = Depends(require_api_key)) -> dict:
+    """
+    Recursively fetch content for a key and all its children.
+    Expects the parent object to have a "children" list of keys.
+    """
+    if not req.key or not req.key.startswith(ALLOWED_KEY_PREFIXES):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Key prefix not allowed")
+    
+    assert redis_client is not None, "Redis client not initialized"
+    
+    # Recursive helper function
+    def get_content_recursive(key: str, visited: set) -> str:
+        if key in visited:
+            return ""
+        visited.add(key)
+        
+        try:
+            # Get object
+            data = redis_client.json().get(key)
+            if not data:
+                return ""
+            
+            # Extract own text
+            # For Document/Chapter, we might want to include title as header if text is missing
+            own_text = data.get("text", "")
+            if not own_text and data.get("title"):
+                level = data.get("type", "")
+                if level == "document": own_text = f"# {data['title']}"
+                elif level == "chapter": own_text = f"## {data['title']}"
+                elif level == "paragraph": own_text = f"### {data['title']}"
+            
+            # Recursively get children text
+            children_text = []
+            if "children" in data and isinstance(data["children"], list):
+                for child_key in data["children"]:
+                    child_content = get_content_recursive(child_key, visited)
+                    if child_content:
+                        children_text.append(child_content)
+            
+            # Combine
+            parts = []
+            if own_text: parts.append(own_text)
+            parts.extend(children_text)
+            
+            return "\n\n".join(parts).strip()
+            
+        except Exception as e:
+            print(f"Error fetching {key}: {e}")
+            return ""
+
+    try:
+        full_content = get_content_recursive(req.key, set())
+        
+        # If content is empty, check if key exists at all
+        if not full_content and not redis_client.exists(req.key):
+             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Key not found")
+        
+        return {"result": full_content}
+        
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Redis error: {exc}")
+
+
 @app.post("/redis/command")
 def command(req: CommandRequest, _: None = Depends(require_api_key)) -> dict:
     command_upper = (req.command or "").upper()
